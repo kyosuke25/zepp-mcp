@@ -10,7 +10,8 @@ function runtime(withSecret = true, emptyHistory = false, detail: Record<string,
   const calls: { path: string; method: string }[] = [];
   const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, scriptPath: 'dist/index.js',
     compatibilityDate: '2026-11-14', compatibilityFlags: ['nodejs_compat'],
-    bindings: { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only',
+    kvNamespaces: ['ZEPP_SESSION'],
+    bindings: { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only', ZEPP_DEVICE_ID: '12345678-1234-4234-8234-123456789abc',
       ...(withSecret ? { MCP_AUTH_TOKEN: bearer } : {}) },
     outboundService: async request => {
       const url = new URL(request.url);

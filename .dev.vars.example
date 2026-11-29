@@ -2,5 +2,7 @@
 # Fill locally; never paste credentials into chat or commit them.
 ZEPP_EMAIL=""
 ZEPP_PASSWORD=""
+# Generate a UUID once, then reuse it for this Worker.
+ZEPP_DEVICE_ID=""
 # Separate random bearer credential for access to this personal MCP endpoint.
 MCP_AUTH_TOKEN=""

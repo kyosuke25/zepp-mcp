@@ -9,7 +9,8 @@ import { apiOrigin, countryCode, dataRoute, loginRouting, normalizeRegion } from
  * Independently implemented with Web Crypto and fetch; no third-party login logger.
  */
 export interface ZeppConfig {
-  ZEPP_EMAIL?: string; ZEPP_PASSWORD?: string;
+  ZEPP_EMAIL?: string; ZEPP_PASSWORD?: string; ZEPP_DEVICE_ID?: string;
+  ZEPP_SESSION?: Pick<KVNamespace, 'get' | 'put'>;
   ZEPP_REGION?: string; ZEPP_COUNTRY?: string; ZEPP_DATA_REGION?: string;
 }
 export type Fetcher = typeof fetch;
@@ -36,6 +37,27 @@ export async function encryptCredentials(form: URLSearchParams): Promise<ArrayBu
   return crypto.subtle.encrypt({ name: 'AES-CBC', iv: encode.encode(protocolIV) }, key, encode.encode(form.toString()));
 }
 
+const sessionMaxAge = 21 * 86400;
+const memoryMaxAge = 15 * 60000;
+interface StoredSession {
+  app_token: string;
+  login_token?: string;
+  user_id: string;
+  saved_at: number;
+  data_origin: string;
+  route_source: string;
+  auth_region?: string;
+  auth_country?: string;
+  redirect_region?: string;
+  redirect_region_present: boolean;
+  login_hint_region?: string;
+  login_region_shape: string;
+  login_region_present: boolean;
+  login_map_present: boolean;
+  routing_warnings: string[];
+  profile: ReturnType<typeof emptyAccountProfile>;
+}
+
 export class ZeppClient {
   #config: ZeppConfig;
   #fetch: Fetcher;
@@ -43,6 +65,8 @@ export class ZeppClient {
   #userId?: string;
   #access?: string;
   #expires = 0;
+  #rejectedToken?: string;
+  #sessionKey?: string;
   #profile = emptyAccountProfile();
   #redactionSecrets: string[] = [];
   #dataOrigin?: string;
@@ -71,7 +95,7 @@ export class ZeppClient {
     this.#fetch = (input, init) => fetcher(input, init);
   }
   matches(c: ZeppConfig): boolean {
-    return (['ZEPP_EMAIL', 'ZEPP_PASSWORD', 'ZEPP_REGION', 'ZEPP_COUNTRY', 'ZEPP_DATA_REGION'] as const)
+    return (['ZEPP_EMAIL', 'ZEPP_PASSWORD', 'ZEPP_DEVICE_ID', 'ZEPP_SESSION', 'ZEPP_REGION', 'ZEPP_COUNTRY', 'ZEPP_DATA_REGION'] as const)
       .every(k => c[k] === this.#config[k]);
   }
   diagnostics() {
@@ -101,7 +125,7 @@ export class ZeppClient {
   /** All strings from upstream or tools pass this filter before MCP output. */
   redact(value: unknown): unknown {
     if (typeof value === 'string') {
-      for (const secret of [this.#config.ZEPP_EMAIL, this.#config.ZEPP_PASSWORD, this.#token, this.#access, ...this.#redactionSecrets]) {
+      for (const secret of [this.#config.ZEPP_EMAIL, this.#config.ZEPP_PASSWORD, this.#token, this.#rejectedToken, this.#access, ...this.#redactionSecrets]) {
         if (secret) value = (value as string).split(secret).join('[REDACTED]');
       }
       const parsed = parseEmbeddedJson(value as string);
@@ -154,7 +178,7 @@ export class ZeppClient {
       this.#authSource = 'failure_cache';
       throw this.#failure.error;
     }
-    this.#pending ??= this.#login().catch(error => {
+    this.#pending ??= this.#loadSession().catch(error => {
       const safe = error instanceof ZeppError ? error : new ZeppError('auth', null, 'unexpected_failure');
       if (['auth_tokens', 'auth_login'].includes(safe.stage)) {
         this.#failure = { until: Date.now() + 300000, error: safe };
@@ -164,7 +188,73 @@ export class ZeppClient {
     await this.#pending;
     return { authenticated: true as const, diagnostics: this.diagnostics() };
   }
-  async #login(): Promise<void> {
+  async #loadSession(): Promise<void> {
+    const c = this.#config;
+    if (!c.ZEPP_EMAIL || !c.ZEPP_PASSWORD) throw new ZeppError('config', null, 'missing_zepp_secrets');
+    const deviceId = c.ZEPP_DEVICE_ID;
+    if (!deviceId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(deviceId)) {
+      throw new ZeppError('config', null, 'missing_or_invalid_device_id');
+    }
+    const kv = c.ZEPP_SESSION;
+    if (kv) {
+      if (!this.#sessionKey) {
+        const scope = JSON.stringify([c.ZEPP_EMAIL, deviceId, c.ZEPP_REGION ?? 'us2',
+          c.ZEPP_COUNTRY ?? 'US', c.ZEPP_DATA_REGION || 'auto']);
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(scope));
+        this.#sessionKey = 'session:v1:' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      }
+      let session: StoredSession | null;
+      try { session = await kv.get<StoredSession>(this.#sessionKey, 'json'); }
+      catch { throw new ZeppError('session', null, 'kv_read_failed'); }
+      if (session && this.#restoreSession(session)) return;
+    }
+
+    const session = await this.#login(deviceId);
+    if (kv) {
+      try { await kv.put(this.#sessionKey!, JSON.stringify(session), { expirationTtl: sessionMaxAge }); }
+      catch {
+        this.#token = undefined;
+        this.#expires = 0;
+        const error = new ZeppError('session', null, 'kv_write_failed');
+        this.#failure = { until: Date.now() + 300000, error };
+        throw error;
+      }
+    }
+    this.#expires = session.saved_at + memoryMaxAge;
+  }
+  #restoreSession(session: StoredSession): boolean {
+    const route = dataRoute(session.data_origin);
+    const now = Date.now();
+    const expiration = session.saved_at + sessionMaxAge * 1000;
+    if (!route || typeof session.app_token !== 'string' || !session.app_token ||
+      session.app_token === this.#rejectedToken || typeof session.user_id !== 'string' || !/^\d{1,30}$/.test(session.user_id) ||
+      !Number.isFinite(session.saved_at) || session.saved_at > now || expiration <= now ||
+      !session.profile || !Array.isArray(session.routing_warnings)) return false;
+
+    this.#token = session.app_token;
+    this.#userId = session.user_id;
+    this.#access = undefined;
+    this.#redactionSecrets = typeof session.login_token === 'string' ? [session.login_token] : [];
+    this.#dataOrigin = route.origin;
+    this.#resolvedRegion = route.region;
+    this.#routeSource = session.route_source;
+    this.#authRegion = normalizeRegion(session.auth_region);
+    this.#authCountry = countryCode(session.auth_country);
+    this.#loginHost = this.#authRegion ? new URL(apiOrigin('api-mifit', this.#authRegion)).hostname : undefined;
+    this.#redirectRegion = session.redirect_region;
+    this.#redirectRegionPresent = session.redirect_region_present;
+    this.#loginHintRegion = session.login_hint_region;
+    this.#loginRegionShape = session.login_region_shape;
+    this.#loginRegionPresent = session.login_region_present;
+    this.#loginMapPresent = session.login_map_present;
+    this.#routingWarnings = session.routing_warnings;
+    this.#profile = session.profile;
+    this.#failure = undefined;
+    this.#expires = Math.min(now + memoryMaxAge, expiration);
+    this.#authSource = 'kv_cache';
+    return true;
+  }
+  async #login(deviceId: string): Promise<StoredSession> {
     this.#token = this.#userId = this.#access = undefined;
     this.#profile = emptyAccountProfile();
     this.#redactionSecrets = [];
@@ -214,7 +304,7 @@ export class ZeppClient {
     this.#authRegion = redirectRegion ?? configuredRegion;
     const loginHost = apiOrigin('api-mifit', this.#authRegion);
     this.#loginHost = new URL(loginHost).hostname;
-    const login = new URLSearchParams({ code: access, device_id: crypto.randomUUID(), device_model: 'android_phone',
+    const login = new URLSearchParams({ code: access, device_id: deviceId, device_model: 'android_phone',
       app_version: '9.12.5', dn: 'api-mifit.zepp.com,api-user.zepp.com,api-watch.zepp.com,app-analytics.zepp.com,auth.zepp.com,api-analytics.zepp.com',
       third_name: 'huami', source: 'com.huami.watch.hmwatchmanager:9.12.5:151689', app_name: 'com.huami.midong',
       country_code: country, grant_type: 'access_token', allow_registration: 'false', lang: 'en' });
@@ -245,10 +335,16 @@ export class ZeppClient {
     this.#routeSource = routing.route ? routing.routeSource! : routing.region ? 'login_response.region'
       : redirectRegion ? 'token_redirect.region' : fallbackRegion ? 'configured_data_region_fallback' : 'configured_auth_region_fallback';
     this.#token = info.app_token; this.#userId = String(info.user_id);
-    if (typeof info.login_token === 'string') this.#redactionSecrets.push(info.login_token);
+    const loginToken = typeof info.login_token === 'string' && info.login_token ? info.login_token : undefined;
+    if (loginToken) this.#redactionSecrets.push(loginToken);
     this.#profile = accountProfile(result, value => this.redact(value) as string);
     this.#failure = undefined;
-    this.#expires = Date.now() + 15 * 60000;
+    return { app_token: this.#token, login_token: loginToken, user_id: this.#userId, saved_at: Date.now(),
+      data_origin: this.#dataOrigin, route_source: this.#routeSource, auth_region: this.#authRegion,
+      auth_country: this.#authCountry, redirect_region: this.#redirectRegion,
+      redirect_region_present: this.#redirectRegionPresent, login_hint_region: this.#loginHintRegion,
+      login_region_shape: this.#loginRegionShape, login_region_present: this.#loginRegionPresent,
+      login_map_present: this.#loginMapPresent, routing_warnings: this.#routingWarnings, profile: this.#profile };
   }
   async #get(stage: string, path: string | ((userId: string) => string), params: Record<string, string>,
     options: { web?: boolean; includeUserId?: boolean; allowEmptyObject?: boolean } = {}): Promise<JsonObject> {
@@ -262,9 +358,13 @@ export class ZeppClient {
       const response = await this.#request(stage, url.toString(), { method: 'GET', headers: {
         apptoken: token, appname: options.web ? 'com.xiaomi.hm.health' : 'com.huami.midong',
         appplatform: options.web ? 'web' : 'android_phone', 'user-agent': userAgent } });
-      if ([401, 403].includes(response.status)) {
+      if (response.status === 401) {
         // A concurrent request may already have obtained a newer session.
-        if (this.#token === token) { this.#token = undefined; this.#expires = 0; }
+        if (this.#token === token) {
+          this.#rejectedToken = token;
+          this.#token = undefined;
+          this.#expires = 0;
+        }
         if (attempt === 0) {
           this.#retryCount++;
           this.#lastRetry = { stage, at: new Date().toISOString(), http_status: response.status };

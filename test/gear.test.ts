@@ -34,7 +34,7 @@ test('gear preserves duplicate ID associations, missing names and unknown respon
 });
 function setup(reply: (url: URL) => Response) {
   const calls: URL[] = []; let logins = 0;
-  const client = new ZeppClient({ ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only' }, (async (input, init) => {
+  const client = new ZeppClient({ ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only', ZEPP_DEVICE_ID: '12345678-1234-4234-8234-123456789abc' }, (async (input, init) => {
     const url = new URL(String(input)); calls.push(url);
     if (url.pathname.endsWith('/tokens')) return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access&region=eu-central-1' } });
     if (url.pathname.endsWith('/login')) { logins++; return Response.json({ token_info: { app_token: `fixture-token-${logins}`, user_id: logins === 1 ? 42 : 43 } }); }

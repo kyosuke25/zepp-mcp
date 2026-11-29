@@ -3,5 +3,6 @@
   "name": "zepp-mcp", "main": "src/index.ts",
   "compatibility_date": "2026-11-14", "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": false },
+  "kv_namespaces": [{ "binding": "ZEPP_SESSION", "id": "51b4f0a52e49486aab36c86dd6df1e86" }],
   "vars": { "ZEPP_REGION": "us2", "ZEPP_COUNTRY": "US", "ZEPP_DATA_REGION": "auto" }
 }

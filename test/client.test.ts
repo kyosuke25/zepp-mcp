@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createDecipheriv } from 'node:crypto';
 import { ZeppClient, ZeppError, encryptCredentials } from '../src/zepp-client';
 
-const config = { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only' };
+const config = { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only', ZEPP_DEVICE_ID: '12345678-1234-4234-8234-123456789abc' };
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const mock = (fn: (url: string, init: RequestInit) => Response | Promise<Response>) =>
   ((input: string | URL | Request, init?: RequestInit) => fn(String(input), init!)) as typeof fetch;
@@ -288,60 +288,59 @@ test('unknown login region without any usable response route cannot silently cho
 });
 
 for (const stage of ['detail', 'history'] as const) {
-  for (const status of [401, 403]) {
-    test(`${stage} ${status} reauthenticates once and retries with the new session and route`, async () => {
-      let logins = 0, tokens = 0, gets = 0;
-      const requests: URL[] = [];
-      const client = new ZeppClient(config, mock((url, init) => {
-        const parsed = new URL(url);
-        if (parsed.pathname.endsWith('/tokens')) {
-          tokens++;
-          return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } });
-        }
-        if (parsed.pathname.endsWith('/login')) {
-          logins++;
-          return json({ region: logins === 1 ? 'us2' : 'de2', token_info: { app_token: `fixture-token-${logins}`, user_id: logins === 1 ? 42 : 43 } });
-        }
-        gets++; requests.push(parsed);
-        assert.equal((init.headers as Record<string, string>).apptoken, `fixture-token-${logins}`);
-        return gets === 1 ? new Response('fixture-private-error', { status })
-          : json({ data: stage === 'detail' ? { trackid: 1700000000 } : { summary: [], next: -1 } });
-      }));
-      await client.authenticate();
-      if (stage === 'detail') assert.equal((await client.workoutDetail('1700000000', 'watch')).trackid, 1700000000);
-      else assert.equal((await client.listWorkouts('1700000001')).count, 0);
-      assert.deepEqual({ logins, tokens, gets }, { logins: 2, tokens: 2, gets: 2 });
-      assert.equal(requests[0].hostname, 'api-mifit-us2.zepp.com');
-      assert.equal(requests[1].hostname, 'api-mifit-de2.zepp.com');
-      assert.equal(requests[1].searchParams.get('userid'), '43');
-      assert.equal(requests[1].searchParams.get('trackid'), stage === 'detail' ? '1700000000' : '1700000001');
-      if (stage === 'detail') assert.equal(requests[1].searchParams.get('source'), 'watch');
-      const diagnostics = client.diagnostics();
-      assert.equal(diagnostics.retry_count, 1);
-      assert.equal(diagnostics.last_retry?.stage, stage);
-      assert.equal(diagnostics.last_retry?.http_status, status);
-      assert.ok(Number.isFinite(Date.parse(diagnostics.last_retry!.at)));
-      assert.equal(diagnostics.upstream_http_status[stage], 200);
-      for (const secret of ['fixture-access', 'fixture-token-1', 'fixture-token-2', 'fixture-private-error', config.ZEPP_PASSWORD]) {
-        assert.ok(!JSON.stringify(diagnostics).includes(secret));
+  const status = 401;
+  test(`${stage} ${status} reauthenticates once and retries with the new session and route`, async () => {
+    let logins = 0, tokens = 0, gets = 0;
+    const requests: URL[] = [];
+    const client = new ZeppClient(config, mock((url, init) => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/tokens')) {
+        tokens++;
+        return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } });
       }
-    });
-    test(`${stage} persistent ${status} stops after one retry without poisoning subsequent authentication`, async () => {
-      let logins = 0, tokens = 0, gets = 0;
-      const client = new ZeppClient(config, mock(url => {
-        if (url.includes('/tokens')) { tokens++; return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } }); }
-        if (url.includes('/login')) { logins++; return json({ token_info: { app_token: `fixture-token-${logins}`, user_id: 42 } }); }
-        gets++; return json({ message: 'fixture-private-error' }, status);
-      }));
-      const request = () => stage === 'detail' ? client.workoutDetail('1700000000', 'watch') : client.listWorkouts();
-      await assert.rejects(request(), e => e instanceof ZeppError && e.stage === stage && e.http_status === status && e.reason === 'upstream_rejected');
-      assert.deepEqual({ logins, tokens, gets }, { logins: 2, tokens: 2, gets: 2 });
-      assert.equal(client.diagnostics().retry_count, 1);
-      // Both rejected tokens were cleared; a new explicit call can log in immediately.
-      assert.equal((await client.authenticate()).authenticated, true);
-      assert.deepEqual({ logins, tokens, gets }, { logins: 3, tokens: 3, gets: 2 });
-    });
-  }
+      if (parsed.pathname.endsWith('/login')) {
+        logins++;
+        return json({ region: logins === 1 ? 'us2' : 'de2', token_info: { app_token: `fixture-token-${logins}`, user_id: logins === 1 ? 42 : 43 } });
+      }
+      gets++; requests.push(parsed);
+      assert.equal((init.headers as Record<string, string>).apptoken, `fixture-token-${logins}`);
+      return gets === 1 ? new Response('fixture-private-error', { status })
+        : json({ data: stage === 'detail' ? { trackid: 1700000000 } : { summary: [], next: -1 } });
+    }));
+    await client.authenticate();
+    if (stage === 'detail') assert.equal((await client.workoutDetail('1700000000', 'watch')).trackid, 1700000000);
+    else assert.equal((await client.listWorkouts('1700000001')).count, 0);
+    assert.deepEqual({ logins, tokens, gets }, { logins: 2, tokens: 2, gets: 2 });
+    assert.equal(requests[0].hostname, 'api-mifit-us2.zepp.com');
+    assert.equal(requests[1].hostname, 'api-mifit-de2.zepp.com');
+    assert.equal(requests[1].searchParams.get('userid'), '43');
+    assert.equal(requests[1].searchParams.get('trackid'), stage === 'detail' ? '1700000000' : '1700000001');
+    if (stage === 'detail') assert.equal(requests[1].searchParams.get('source'), 'watch');
+    const diagnostics = client.diagnostics();
+    assert.equal(diagnostics.retry_count, 1);
+    assert.equal(diagnostics.last_retry?.stage, stage);
+    assert.equal(diagnostics.last_retry?.http_status, status);
+    assert.ok(Number.isFinite(Date.parse(diagnostics.last_retry!.at)));
+    assert.equal(diagnostics.upstream_http_status[stage], 200);
+    for (const secret of ['fixture-access', 'fixture-token-1', 'fixture-token-2', 'fixture-private-error', config.ZEPP_PASSWORD]) {
+      assert.ok(!JSON.stringify(diagnostics).includes(secret));
+    }
+  });
+  test(`${stage} persistent ${status} stops after one retry without poisoning subsequent authentication`, async () => {
+    let logins = 0, tokens = 0, gets = 0;
+    const client = new ZeppClient(config, mock(url => {
+      if (url.includes('/tokens')) { tokens++; return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } }); }
+      if (url.includes('/login')) { logins++; return json({ token_info: { app_token: `fixture-token-${logins}`, user_id: 42 } }); }
+      gets++; return json({ message: 'fixture-private-error' }, status);
+    }));
+    const request = () => stage === 'detail' ? client.workoutDetail('1700000000', 'watch') : client.listWorkouts();
+    await assert.rejects(request(), e => e instanceof ZeppError && e.stage === stage && e.http_status === status && e.reason === 'upstream_rejected');
+    assert.deepEqual({ logins, tokens, gets }, { logins: 2, tokens: 2, gets: 2 });
+    assert.equal(client.diagnostics().retry_count, 1);
+    // Both rejected tokens were cleared; a new explicit call can log in immediately.
+    assert.equal((await client.authenticate()).authenticated, true);
+    assert.deepEqual({ logins, tokens, gets }, { logins: 3, tokens: 3, gets: 2 });
+  });
 }
 
 test('reauthentication login failure retains auth cooldown and does not retry the data request', async () => {
@@ -412,4 +411,71 @@ test('full history surface keeps unknown fields, compound values, nulls and spor
     nullable: null, active: false, training_sessions: 2, shoeName: 'Fixture shoe', profile: { birthday: '2000-01-01' } });
   assert.equal(JSON.stringify(result).includes('fixture-private'), false);
   assert.equal(n, 3);
+});
+
+test('KV restores the routed session across clients and replaces it after a 401 using the same device ID', async () => {
+  const records = new Map<string, string>();
+  const kv = {
+    async get(key: string) { return JSON.parse(records.get(key) ?? 'null'); },
+    async put(key: string, value: string, options: KVNamespacePutOptions) {
+      assert.equal(options.expirationTtl, 21 * 86400);
+      records.set(key, value);
+    },
+  } as NonNullable<ConstructorParameters<typeof ZeppClient>[0]['ZEPP_SESSION']>;
+  const settings = { ...config, ZEPP_SESSION: kv };
+  let registrations = 0;
+  const deviceIds: string[] = [];
+  const requests: { token: string | null; host: string; user: string | null }[] = [];
+  let status = 200;
+  const fetcher = mock((url, init) => {
+    const target = new URL(url);
+    if (target.pathname.endsWith('/tokens')) {
+      registrations++;
+      return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } });
+    }
+    if (target.pathname.endsWith('/login')) {
+      deviceIds.push((init.body as URLSearchParams).get('device_id')!);
+      return json({ region: registrations === 1 ? 'de2' : 'us3',
+        token_info: { app_token: `fixture-app-${registrations}`, login_token: 'fixture-login-secret', user_id: 40 + registrations } });
+    }
+    requests.push({ token: new Headers(init.headers).get('apptoken'), host: target.hostname, user: target.searchParams.get('userid') });
+    return registrations === 1 && status !== 200 ? json({ message: 'rejected' }, status) : json({ data: { summary: [] } });
+  });
+
+  await new ZeppClient(settings, fetcher).authenticate();
+  const restored = new ZeppClient(settings, fetcher);
+  assert.equal((await restored.listWorkouts()).diagnostics.authentication_source, 'kv_cache');
+  assert.equal(restored.redact('fixture-login-secret'), '[REDACTED]');
+  assert.equal(registrations, 1);
+
+  status = 403;
+  await assert.rejects(restored.listWorkouts(), error => error instanceof ZeppError && error.http_status === 403);
+  assert.equal(registrations, 1);
+  assert.equal(restored.diagnostics().retry_count, 0);
+
+  status = 401;
+  await restored.listWorkouts();
+  assert.equal(restored.diagnostics().retry_count, 1);
+  assert.deepEqual(deviceIds, [config.ZEPP_DEVICE_ID, config.ZEPP_DEVICE_ID]);
+  assert.deepEqual(requests, [
+    ...Array.from({ length: 3 }, () => ({ token: 'fixture-app-1', host: 'api-mifit-de2.zepp.com', user: '41' })),
+    { token: 'fixture-app-2', host: 'api-mifit-us3.zepp.com', user: '42' },
+  ]);
+  assert.equal((await new ZeppClient(settings, fetcher).authenticate()).diagnostics.authentication_source, 'kv_cache');
+  assert.equal(registrations, 2);
+
+  // An expired record can still be returned by an eventually consistent cache.
+  const [key, value] = [...records.entries()][0];
+  records.set(key, JSON.stringify({ ...JSON.parse(value), saved_at: Date.now() - 22 * 86400000 }));
+  assert.equal((await new ZeppClient(settings, fetcher).authenticate()).diagnostics.authentication_source, 'login');
+  assert.equal(registrations, 3);
+});
+
+test('missing or invalid device IDs fail before contacting Zepp', async () => {
+  for (const ZEPP_DEVICE_ID of [undefined, 'invalid']) {
+    let calls = 0;
+    const client = new ZeppClient({ ...config, ZEPP_DEVICE_ID }, mock(() => { calls++; return json({}); }));
+    await assert.rejects(client.authenticate(), error => error instanceof ZeppError && error.reason === 'missing_or_invalid_device_id');
+    assert.equal(calls, 0);
+  }
 });

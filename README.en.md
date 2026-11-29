@@ -51,6 +51,8 @@ Before running tests, `npm test` builds the bundle with `wrangler deploy --dry-r
 ```sh
 npx wrangler login
 npx wrangler whoami
+npx wrangler kv namespace create ZEPP_SESSION
+# Replace the placeholder KV ID in wrangler.jsonc with the returned ID.
 npx wrangler deploy
 ```
 
@@ -62,7 +64,7 @@ https://<worker-name>.<account-subdomain>.workers.dev
 
 This is a placeholder. The developer's live server URL is not included in this repository. Until secrets are configured, `/mcp` remains closed with HTTP 503.
 
-## 3. Configure the three secrets
+## 3. Configure the four secrets
 
 Set Worker secrets using these **exact names**.
 
@@ -70,7 +72,10 @@ Set Worker secrets using these **exact names**.
 | --- | --- |
 | `ZEPP_EMAIL` | The email linked to the Zepp account containing your workouts |
 | `ZEPP_PASSWORD` | That account's Zepp password |
+| `ZEPP_DEVICE_ID` | A UUID generated once and reused for this Worker |
 | `MCP_AUTH_TOKEN` | An independently generated random string, **at least 32 characters** |
+
+Generate the device UUID once with `node -p "crypto.randomUUID()"` and reuse it across deployments.
 
 Generate `MCP_AUTH_TOKEN` yourself using a password manager or a similar generator, and store it in your password manager. Do not reuse your Zepp or Google password. You will configure the same value in your MCP client later.
 
@@ -79,6 +84,7 @@ Generate `MCP_AUTH_TOKEN` yourself using a password manager or a similar generat
 ```sh
 npx wrangler secret put ZEPP_EMAIL
 npx wrangler secret put ZEPP_PASSWORD
+npx wrangler secret put ZEPP_DEVICE_ID
 npx wrangler secret put MCP_AUTH_TOKEN
 ```
 
@@ -88,7 +94,7 @@ Enter each value at its interactive prompt. Do not paste secret values into comm
 
 1. Open your Worker under **Workers & Pages**.
 2. Go to **Settings → Variables and Secrets → Add**.
-3. Select **Secret** and enter the name and value above. Register all three as secrets.
+3. Select **Secret** and enter the name and value above. Register all four as secrets.
 4. Select **Deploy** to save and apply the changes.
 
 The CLI and dashboard are alternatives; you do not need to register the secrets twice. See [Cloudflare's secrets documentation](https://developers.cloudflare.com/workers/configuration/secrets/) for details.
@@ -152,7 +158,7 @@ An MCP `initialize` or `tools/list` POST with the Bearer header returning HTTP 2
 | `list_gear` | Optional `gear_type` | One My Gear page, with complete attributes and gearId-to-name/distance associations |
 | `get_device_settings` | `device_sources` | Settings metadata for known source IDs; not paired-device inventory |
 
-For the first live check, run `run_poc` **once**. If history is empty, detail retrieval is skipped. On failure, inspect the diagnostics instead of repeatedly calling with guessed settings. Zepp API calls other than authentication are GET requests only. There are no data writes or automatic pagination. Only HTTP 401/403 during history or detail retrieval invalidates the session and triggers reauthentication and at most one retry of the same data request. A second rejection stops the request; data-stage rejections are not cached as authentication failures for five minutes. Login-stage failures (auth_tokens/auth_login) are cached for five minutes and are not automatically retried.
+For the first live check, run `run_poc` **once**. If history is empty, detail retrieval is skipped. On failure, inspect the diagnostics instead of repeatedly calling with guessed settings. Zepp API calls other than authentication are GET requests only. There are no data writes or automatic pagination. Only HTTP 401 during history or detail retrieval invalidates the session and triggers reauthentication and at most one retry of the same data request. A second rejection stops the request; data-stage rejections are not cached as authentication failures for five minutes. Login-stage failures (auth_tokens/auth_login) are cached for five minutes and are not automatically retried.
 
 
 This version uses Bearer-header authentication. It has no OAuth login page, automatic client registration, or legacy standalone SSE endpoint. Clients that cannot set custom headers require additional support.
@@ -194,7 +200,7 @@ Production verification of 0.2.16 confirmed HTTP 200 for both properties RANGE a
 {"section":"properties","property_names":["huami.midong.user.version"],"property_mode":"RANGE"}
 ```
 
-All tools are read-only with no automatic pagination. Health GETs use the host resolved during authentication and `appplatform: web`, while mobile profile, properties and gear use `android_phone`. HTTP 401/403 triggers at most one reauthentication and retry; the tools never probe another API or region automatically. Authentication material is excluded and redacted even inside embedded JSON/Base64 JSON. Empty responses do not necessarily mean that no measurements exist: device, date range, region, and upstream behavior affect availability.
+All tools are read-only with no automatic pagination. Health GETs use the host resolved during authentication and `appplatform: web`, while mobile profile, properties and gear use `android_phone`. HTTP 401 triggers at most one reauthentication and retry; the tools never probe another API or region automatically. Authentication material is excluded and redacted even inside embedded JSON/Base64 JSON. Empty responses do not necessarily mean that no measurements exist: device, date range, region, and upstream behavior affect availability.
 
 ## Local development
 

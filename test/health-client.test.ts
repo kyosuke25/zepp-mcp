@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ZeppClient, ZeppError } from '../src/zepp-client';
-const config = { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only' };
+const config = { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only', ZEPP_DEVICE_ID: '12345678-1234-4234-8234-123456789abc' };
 function setup(reply: (url: URL, headers: Headers) => Response) {
   const calls: URL[] = []; let logins = 0;
   const client = new ZeppClient(config, (async (input, init) => {

@@ -36,7 +36,7 @@ export function createServer(client: ZeppClient) {
     return { track_id: args.track_id, ...decodeWorkout(detail, args.track_id), diagnostics: client.diagnostics() };
   }));
   server.registerTool('run_poc', {
-    description: 'Run the minimal proof once: authenticate, fetch ONE history page and ONE workout detail, decode samples including cadence. Never paginate. History/detail HTTP 401/403 triggers reauthentication and at most one retry per data request.',
+    description: 'Run the minimal proof once: authenticate, fetch ONE history page and ONE workout detail, decode samples including cadence. Never paginate. History/detail HTTP 401 triggers reauthentication and at most one retry per data request.',
     inputSchema: {}, annotations,
   }, () => safeResult(async () => {
     await client.authenticate();

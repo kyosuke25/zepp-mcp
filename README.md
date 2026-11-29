@@ -51,6 +51,8 @@ npm run check:public
 ```sh
 npx wrangler login
 npx wrangler whoami
+npx wrangler kv namespace create ZEPP_SESSION
+# wrangler.jsonc の KV ID のプレースホルダを、出力された ID に置き換える
 npx wrangler deploy
 ```
 
@@ -62,7 +64,7 @@ https://<worker-name>.<account-subdomain>.workers.dev
 
 これはプレースホルダです。このリポジトリに開発者の稼働サーバーURLは含めていません。シークレットをまだ設定していない段階では、`/mcp`は503で閉じています。
 
-## 3. シークレット3つを設定
+## 3. シークレット4つを設定
 
 次の**正確な名前**で、Workerのシークレットを設定します。
 
@@ -70,7 +72,10 @@ https://<worker-name>.<account-subdomain>.workers.dev
 | --- | --- |
 | `ZEPP_EMAIL` | ワークアウトのあるZeppアカウントに紐付けたメール |
 | `ZEPP_PASSWORD` | そのアカウントのZepp用パスワード |
+| `ZEPP_DEVICE_ID` | 一度生成し、このWorkerで使い続ける固定UUID |
 | `MCP_AUTH_TOKEN` | 自分で生成する独立したランダム文字列、**32文字以上** |
+
+`node -p "crypto.randomUUID()"` でデバイスUUIDを一度生成し、再デプロイ時も同じ値を使います。
 
 `MCP_AUTH_TOKEN`はパスワードマネージャーの生成機能等で作り、同じパスワードマネージャーへ保管してください。ZeppやGoogleのパスワードを流用しないでください。後でMCPクライアントにも同じ値を設定します。
 
@@ -79,6 +84,7 @@ https://<worker-name>.<account-subdomain>.workers.dev
 ```sh
 npx wrangler secret put ZEPP_EMAIL
 npx wrangler secret put ZEPP_PASSWORD
+npx wrangler secret put ZEPP_DEVICE_ID
 npx wrangler secret put MCP_AUTH_TOKEN
 ```
 
@@ -88,7 +94,7 @@ npx wrangler secret put MCP_AUTH_TOKEN
 
 1. **Workers & Pages**から自分が作ったWorkerを開きます。
 2. **Settings → Variables and Secrets → Add**を開きます。
-3. 種類に**Secret**を選び、上記の名前と値を入力します。3つともSecretとして登録してください。
+3. 種類に**Secret**を選び、上記の名前と値を入力します。4つともSecretとして登録してください。
 4. 画面の**Deploy**で保存・適用します。
 
 CLIとダッシュボードは代替手段です。両方で二重登録する必要はありません。詳しくは[Cloudflareのシークレット設定](https://developers.cloudflare.com/workers/configuration/secrets/)を参照してください。
@@ -152,7 +158,7 @@ Bearer付きのMCP `initialize`または`tools/list`へのPOSTがHTTP 200で返�
 | `list_gear` | 任意の`gear_type` | My Gearを1ページ取得。gearId→名前・累計距離の対応と全属性を返す |
 | `get_device_settings` | `device_sources` | 既知ソースIDのデバイス設定メタデータ。ペアリング一覧ではない |
 
-初回は`run_poc`を**1回だけ**実行します。空履歴なら詳細取得を省略します。失敗時は診断を確認し、推測した設定で呼び出しを繰り返さないでください。認証以外のZepp APIはGETのみで、書き込み・自動ページングはありません。履歴・詳細取得のHTTP 401/403に限り、セッションを破棄して再認証し、同じ取得要求を最大1回だけ再試行します。再度の拒否で打ち切り、データ段の拒否は5分間の認証失敗キャッシュに保存しません。ログイン段（auth_tokens/auth_login）の失敗は5分間キャッシュし、自動再試行しません。
+初回は`run_poc`を**1回だけ**実行します。空履歴なら詳細取得を省略します。失敗時は診断を確認し、推測した設定で呼び出しを繰り返さないでください。認証以外のZepp APIはGETのみで、書き込み・自動ページングはありません。履歴・詳細取得のHTTP 401に限り、セッションを破棄して再認証し、同じ取得要求を最大1回だけ再試行します。再度の拒否で打ち切り、データ段の拒否は5分間の認証失敗キャッシュに保存しません。ログイン段（auth_tokens/auth_login）の失敗は5分間キャッシュし、自動再試行しません。
 
 
 この版はBearerヘッダー認証です。OAuthログイン画面、クライアント自動登録、旧独立SSEエンドポイントはありません。任意ヘッダーを設定できないクライアントへの対応は別途必要です。
@@ -194,7 +200,7 @@ Bearer付きのMCP `initialize`または`tools/list`へのPOSTがHTTP 200で返�
 {"section":"properties","property_names":["huami.midong.user.version"],"property_mode":"RANGE"}
 ```
 
-いずれも読み取り専用・自動ページングなし。取得先は認証応答で解決したホスト、健康系GETは`appplatform: web`、mobileプロフィール・properties・ギアは`android_phone`を用います。401/403は最大1回だけ再認証・再試行し、別API・別地域へ自動で切り替えません。全応答はネストしたJSON/Base64 JSON内も認証情報を除外・redactします。空応答は計測不在の証拠とは限らず、機種・期間・地域・上流仕様の影響を受けます。
+いずれも読み取り専用・自動ページングなし。取得先は認証応答で解決したホスト、健康系GETは`appplatform: web`、mobileプロフィール・properties・ギアは`android_phone`を用います。401は最大1回だけ再認証・再試行し、別API・別地域へ自動で切り替えません。全応答はネストしたJSON/Base64 JSON内も認証情報を除外・redactします。空応答は計測不在の証拠とは限らず、機種・期間・地域・上流仕様の影響を受けます。
 
 ## ローカル開発
 
