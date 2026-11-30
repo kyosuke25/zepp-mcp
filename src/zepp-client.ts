@@ -10,6 +10,7 @@ import { apiOrigin, countryCode, dataRoute, loginRouting, normalizeRegion } from
  */
 export interface ZeppConfig {
   ZEPP_EMAIL?: string; ZEPP_PASSWORD?: string; ZEPP_DEVICE_ID?: string;
+  ZEPP_PLATFORM?: string;
   ZEPP_SESSION?: Pick<KVNamespace, 'get' | 'put'>;
   ZEPP_REGION?: string; ZEPP_COUNTRY?: string; ZEPP_DATA_REGION?: string;
 }
@@ -26,7 +27,33 @@ export class ZeppError extends Error {
 function object(value: unknown): JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 }
-const userAgent = 'Zepp/9.12.5 (Pixel 4; Android 12; Density/2.75)';
+const identities = {
+  android: {
+    phone: 'android_phone',
+    version: '9.12.5',
+    build: '151689',
+    vb: '202509151347',
+    sourceApp: 'com.huami.watch.hmwatchmanager',
+    userAgent: 'Zepp/9.12.5 (Pixel 4; Android 12; Density/2.75)',
+  },
+  ios: {
+    phone: 'ios_phone',
+    version: '9.12.5',
+    build: '151690',
+    vb: '202509150930',
+    sourceApp: 'com.huami.midong',
+    userAgent: 'Zepp/9.12.5 (iPhone; iOS 18.6.2; Scale/3.00)',
+  },
+} as const;
+
+function platform(value: ZeppConfig['ZEPP_PLATFORM']): keyof typeof identities {
+  return value === 'ios' ? 'ios' : 'android';
+}
+
+async function sessionKey(scope: string[]): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(scope)));
+  return 'session:v1:' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
 // Public protocol constants from huami-token, NOT user secrets or encryption at rest.
 const protocolKey = 'xeNtBVqzDc6tuNTh';
 const protocolIV = 'MAAAYAAAAAAAAABg';
@@ -61,6 +88,8 @@ interface StoredSession {
 export class ZeppClient {
   #config: ZeppConfig;
   #fetch: Fetcher;
+  readonly #platform: keyof typeof identities;
+  readonly #identity: typeof identities[keyof typeof identities];
   #token?: string;
   #userId?: string;
   #access?: string;
@@ -91,15 +120,18 @@ export class ZeppClient {
   #failure?: { until: number; error: ZeppError };
   constructor(config: ZeppConfig, fetcher: Fetcher = fetch) {
     this.#config = { ...config };
+    this.#platform = platform(config.ZEPP_PLATFORM);
+    this.#identity = identities[this.#platform];
     // A native Workers fetch must not be called with this client as its receiver.
     this.#fetch = (input, init) => fetcher(input, init);
   }
   matches(c: ZeppConfig): boolean {
-    return (['ZEPP_EMAIL', 'ZEPP_PASSWORD', 'ZEPP_DEVICE_ID', 'ZEPP_SESSION', 'ZEPP_REGION', 'ZEPP_COUNTRY', 'ZEPP_DATA_REGION'] as const)
+    return this.#platform === platform(c.ZEPP_PLATFORM) &&
+      (['ZEPP_EMAIL', 'ZEPP_PASSWORD', 'ZEPP_DEVICE_ID', 'ZEPP_SESSION', 'ZEPP_REGION', 'ZEPP_COUNTRY', 'ZEPP_DATA_REGION'] as const)
       .every(k => c[k] === this.#config[k]);
   }
   diagnostics() {
-    return { implementation_version: '0.2.16', user_id: this.#userId ?? null,
+    return { platform: this.#platform, implementation_version: '0.2.16', user_id: this.#userId ?? null,
       authentication_source: this.#authSource, upstream_status_scope: 'last_observed',
       retry_count: this.#retryCount, last_retry: this.#lastRetry ? { ...this.#lastRetry } : null,
       account_profile: { ...this.#profile },
@@ -197,15 +229,17 @@ export class ZeppClient {
     }
     const kv = c.ZEPP_SESSION;
     if (kv) {
-      if (!this.#sessionKey) {
-        const scope = JSON.stringify([c.ZEPP_EMAIL, deviceId, c.ZEPP_REGION ?? 'us2',
-          c.ZEPP_COUNTRY ?? 'US', c.ZEPP_DATA_REGION || 'auto']);
-        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(scope));
-        this.#sessionKey = 'session:v1:' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-      }
+      const scope = [c.ZEPP_EMAIL, deviceId, c.ZEPP_REGION ?? 'us2',
+        c.ZEPP_COUNTRY ?? 'US', c.ZEPP_DATA_REGION || 'auto'];
+      this.#sessionKey ??= await sessionKey([...scope, this.#platform]);
       let session: StoredSession | null;
-      try { session = await kv.get<StoredSession>(this.#sessionKey, 'json'); }
-      catch { throw new ZeppError('session', null, 'kv_read_failed'); }
+      try {
+        session = await kv.get<StoredSession>(this.#sessionKey, 'json');
+        // Sessions written before platform scoping were all Android sessions.
+        if (!session && this.#platform === 'android') {
+          session = await kv.get<StoredSession>(await sessionKey(scope), 'json');
+        }
+      } catch { throw new ZeppError('session', null, 'kv_read_failed'); }
       if (session && this.#restoreSession(session)) return;
     }
 
@@ -278,10 +312,11 @@ export class ZeppClient {
       region: c.ZEPP_REGION === 'de2' ? 'eu-central-1' : c.ZEPP_REGION === 'cn' ? 'cn-north-1' : 'us-west-2',
       country_code: country });
     form.append('token', 'access'); form.append('token', 'refresh');
+    const identity = this.#identity;
     const response = await this.#request('auth_tokens', `${authHost}/v2/registrations/tokens`, {
       method: 'POST', body: await encryptCredentials(form), headers: {
-        app_name: 'com.huami.midong', appname: 'com.huami.midong', cv: '151689_9.12.5', v: '2.0',
-        appplatform: 'android_phone', vb: '202509151347', vn: '9.12.5', 'user-agent': userAgent,
+        app_name: 'com.huami.midong', appname: 'com.huami.midong', cv: `${identity.build}_${identity.version}`, v: '2.0',
+        appplatform: identity.phone, vb: identity.vb, vn: identity.version, 'user-agent': identity.userAgent,
         'x-hm-ekv': '1', 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' } });
     if (response.status !== 303) {
       if (!response.ok) await this.#json('auth_tokens', response);
@@ -304,9 +339,9 @@ export class ZeppClient {
     this.#authRegion = redirectRegion ?? configuredRegion;
     const loginHost = apiOrigin('api-mifit', this.#authRegion);
     this.#loginHost = new URL(loginHost).hostname;
-    const login = new URLSearchParams({ code: access, device_id: deviceId, device_model: 'android_phone',
-      app_version: '9.12.5', dn: 'api-mifit.zepp.com,api-user.zepp.com,api-watch.zepp.com,app-analytics.zepp.com,auth.zepp.com,api-analytics.zepp.com',
-      third_name: 'huami', source: 'com.huami.watch.hmwatchmanager:9.12.5:151689', app_name: 'com.huami.midong',
+    const login = new URLSearchParams({ code: access, device_id: deviceId, device_model: identity.phone,
+      app_version: identity.version, dn: 'api-mifit.zepp.com,api-user.zepp.com,api-watch.zepp.com,app-analytics.zepp.com,auth.zepp.com,api-analytics.zepp.com',
+      third_name: 'huami', source: `${identity.sourceApp}:${identity.version}:${identity.build}`, app_name: 'com.huami.midong',
       country_code: country, grant_type: 'access_token', allow_registration: 'false', lang: 'en' });
     if (country === 'US') login.set('countryState', 'US-NY');
     const loginResponse = await this.#request('auth_login', `${loginHost}/v2/client/login`, {
@@ -357,7 +392,7 @@ export class ZeppClient {
       url.search = new URLSearchParams({ ...params, ...(options.includeUserId === false ? {} : { userid: this.#userId! }) }).toString();
       const response = await this.#request(stage, url.toString(), { method: 'GET', headers: {
         apptoken: token, appname: options.web ? 'com.xiaomi.hm.health' : 'com.huami.midong',
-        appplatform: options.web ? 'web' : 'android_phone', 'user-agent': userAgent } });
+        appplatform: options.web ? 'web' : this.#identity.phone, 'user-agent': this.#identity.userAgent } });
       if (response.status === 401) {
         // A concurrent request may already have obtained a newer session.
         if (this.#token === token) {
@@ -387,7 +422,7 @@ export class ZeppClient {
     this.#dateRange(fromDate, toDate);
     if (!['summary', 'detail'].includes(queryType)) throw new ZeppError('health', null, 'invalid_query_type');
     const payload = await this.#get('band_data', '/v1/data/band_data.json', { query_type: queryType,
-      device_type: 'android_phone', from_date: fromDate, to_date: toDate }, { web: true });
+      device_type: this.#identity.phone, from_date: fromDate, to_date: toDate }, { web: true });
     const encoded = publicUpstreamData(payload) as JsonObject;
     // Primary response is structured; retain the encoded wire form explicitly.
     return { upstream: decodedJsonFields(encoded), encoded_upstream: encoded,

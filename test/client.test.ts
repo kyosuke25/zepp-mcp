@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createDecipheriv } from 'node:crypto';
+import { createDecipheriv, createHash } from 'node:crypto';
 import { ZeppClient, ZeppError, encryptCredentials } from '../src/zepp-client';
 
 const config = { ZEPP_EMAIL: 'fixture@example.invalid', ZEPP_PASSWORD: 'fixture-password-only', ZEPP_DEVICE_ID: '12345678-1234-4234-8234-123456789abc' };
@@ -43,6 +43,64 @@ test('two auth POSTs + one history GET + one detail GET, cursor/source propagate
   assert.equal(history.items[0].app_token, undefined);
   assert.deepEqual(client.redact([config.ZEPP_EMAIL, config.ZEPP_PASSWORD, 'fixture-app-token', 'fixture-access']), Array(4).fill('[REDACTED]'));
 });
+for (const ZEPP_PLATFORM of [undefined, 'invalid', 'ios']) {
+  test(`ZEPP_PLATFORM=${ZEPP_PLATFORM} selects the request identity and diagnostics`, async () => {
+    const ios = ZEPP_PLATFORM === 'ios';
+    const phone = ios ? 'ios_phone' : 'android_phone';
+    const userAgent = ios ? 'Zepp/9.12.5 (iPhone; iOS 18.6.2; Scale/3.00)'
+      : 'Zepp/9.12.5 (Pixel 4; Android 12; Density/2.75)';
+    const calls: { path: string; headers: Headers; params: URLSearchParams; body: RequestInit['body'] }[] = [];
+    const client = new ZeppClient({ ...config, ZEPP_PLATFORM }, mock((url, init) => {
+      const { pathname, searchParams } = new URL(url);
+      calls.push({ path: pathname, headers: new Headers(init.headers), params: searchParams, body: init.body });
+      switch (pathname) {
+        case '/v2/registrations/tokens':
+          return new Response(null, { status: 303, headers: { location: 'https://example.invalid/?access=fixture-access' } });
+        case '/v2/client/login':
+          return json({ token_info: { app_token: 'fixture-app-token', user_id: '42' } });
+        case '/v1/sport/run/history.json':
+          return json({ data: { summary: [] } });
+        case '/v1/data/band_data.json':
+          return json({ data: [] });
+        default:
+          throw new Error(`Unexpected request: ${pathname}`);
+      }
+    }));
+    assert.equal((await client.listWorkouts()).diagnostics.platform, ios ? 'ios' : 'android');
+    await client.dailyData('2025-09-15', '2025-09-15');
+    assert.deepEqual(calls.map(call => call.path), [
+      '/v2/registrations/tokens', '/v2/client/login', '/v1/sport/run/history.json', '/v1/data/band_data.json',
+    ]);
+    const [tokens, login, history, daily] = calls;
+    assert.deepEqual(Object.fromEntries(tokens.headers), {
+      app_name: 'com.huami.midong', appname: 'com.huami.midong', appplatform: phone,
+      cv: ios ? '151690_9.12.5' : '151689_9.12.5', vb: ios ? '202509150930' : '202509151347',
+      vn: '9.12.5', v: '2.0', 'user-agent': userAgent, 'x-hm-ekv': '1',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    });
+    assert.deepEqual(Object.fromEntries(login.headers), {
+      app_name: 'com.huami.webapp', appname: 'com.huami.webapp',
+      origin: 'https://user.zepp.com', referer: 'https://user.zepp.com/',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    });
+    const form = login.body as URLSearchParams;
+    assert.equal(form.get('device_model'), phone);
+    assert.equal(form.get('app_version'), '9.12.5');
+    assert.equal(form.get('app_name'), 'com.huami.midong');
+    assert.equal(form.get('source'), ios ? 'com.huami.midong:9.12.5:151690'
+      : 'com.huami.watch.hmwatchmanager:9.12.5:151689');
+    assert.deepEqual(Object.fromEntries(history.headers), {
+      apptoken: 'fixture-app-token', appname: 'com.huami.midong', appplatform: phone, 'user-agent': userAgent,
+    });
+    assert.deepEqual(Object.fromEntries(daily.headers), {
+      apptoken: 'fixture-app-token', appname: 'com.xiaomi.hm.health', appplatform: 'web', 'user-agent': userAgent,
+    });
+    assert.equal(daily.params.get('device_type'), phone);
+    assert.equal(client.matches({ ...config, ZEPP_PLATFORM: 'android' }), !ios);
+    assert.equal(client.matches({ ...config, ZEPP_PLATFORM: 'ios' }), ios);
+  });
+}
+
 test('auth HTTP rejection stops once; cooldown retains only numeric code and safe reason', async () => {
   let count = 0;
   const client = new ZeppClient(config, mock(() => { count++; return json({ error_code: '0125', message: config.ZEPP_PASSWORD, access: 'DO-NOT-EMIT' }, 429); }));
@@ -469,6 +527,18 @@ test('KV restores the routed session across clients and replaces it after a 401 
   records.set(key, JSON.stringify({ ...JSON.parse(value), saved_at: Date.now() - 22 * 86400000 }));
   assert.equal((await new ZeppClient(settings, fetcher).authenticate()).diagnostics.authentication_source, 'login');
   assert.equal(registrations, 3);
+
+  // Simulate a deployment with only the original, unscoped Android record.
+  const legacyScope = [config.ZEPP_EMAIL, config.ZEPP_DEVICE_ID, 'us2', 'US', 'auto'];
+  const legacyKey = 'session:v1:' + createHash('sha256').update(JSON.stringify(legacyScope)).digest('hex');
+  records.set(legacyKey, records.get(key)!);
+  records.delete(key);
+  assert.equal((await new ZeppClient(settings, fetcher).authenticate()).diagnostics.authentication_source, 'kv_cache');
+  const iosSettings = { ...settings, ZEPP_PLATFORM: 'ios' };
+  assert.equal((await new ZeppClient(iosSettings, fetcher).authenticate()).diagnostics.authentication_source, 'login');
+  assert.equal((await new ZeppClient(iosSettings, fetcher).authenticate()).diagnostics.user_id, '44');
+  assert.equal((await new ZeppClient(settings, fetcher).authenticate()).diagnostics.user_id, '43');
+  assert.equal(registrations, 4);
 });
 
 test('missing or invalid device IDs fail before contacting Zepp', async () => {
